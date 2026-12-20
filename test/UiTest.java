@@ -160,9 +160,12 @@ public class UiTest {
         int[] legal = new int[256];
         Object b = board();
         Method lm = b.getClass().getMethod("legalMoves", int[].class);
+        // the user side plays sensible moves (a short search), so the strong bot cannot mate it early
+        uz.shaxmat.engine.Search userSide = new uz.shaxmat.engine.Search(14);
         for (int i = 0; i < 6; i++) {
             int n = (Integer) lm.invoke(board(), (Object) legal);
-            playByKeys(legal[(i * 7) % n]);
+            check("user has moves", n > 0);
+            playByKeys(userSide.think((uz.shaxmat.engine.Board) board(), 30, 60, 0, false));
             check("user move " + (i + 2) + " by keys", moveCount() == 3 + 2 * i);
             if (i == 2) {
                 Emu.key(canvas, Canvas.KEY_NUM5);
@@ -256,6 +259,7 @@ public class UiTest {
 
         // game over alert: mate in one for the user
         call(canvas, "pause");
+        call(game(), "reset");
         setFen.invoke(board(), "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1");
         refresh.invoke(game());
         set(canvas, "gameOverShown", false);

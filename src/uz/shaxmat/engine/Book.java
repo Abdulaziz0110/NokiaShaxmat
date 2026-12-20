@@ -101,6 +101,11 @@ public final class Book {
                 for (int j = 0; j < n; j++) {
                     int m = legal[j];
                     if (Board.from(m) == from && Board.to(m) == to && Board.promo(m) == pr) {
+                        // never repeat a position from the book: the search decides about draws
+                        b.make(m);
+                        boolean rep = b.isRepetition();
+                        b.unmake();
+                        if (rep) break;
                         cand[c] = m;
                         w[c] = data[o + 6] & 255;
                         total += w[c];
