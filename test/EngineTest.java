@@ -60,18 +60,26 @@ public class EngineTest {
         }
         check("incremental hash/eval consistent over 200 random games", incOk);
 
-        // book lines legal
-        boolean bookOk = true;
-        for (int i = 0; i < Book.lineCount(); i++) {
-            b.setStart();
-            String[] mv = Book.line(i).split(" ");
-            for (String u : mv) {
-                int m = b.parseUci(u);
-                if (m == 0) { System.out.println("  bad book move " + u + " in line " + i); bookOk = false; break; }
-                b.make(m);
+        // opening book: loads, and answers along the theory lines it was built from
+        int bsize = Book.size();
+        check("book loaded: " + bsize + " entries", bsize > 10000);
+        int probes = 0, hits = 0;
+        try {
+            for (String line : java.nio.file.Files.readAllLines(java.nio.file.Paths.get("tools/book/openings.txt"))) {
+                b.setStart();
+                String[] mv = line.split("\t")[1].split(" ");
+                for (String u : mv) {
+                    Book.reset();
+                    probes++;
+                    if (Book.probe(b) != 0) hits++;
+                    int m = b.parseUci(u);
+                    if (m == 0) { hits = -1000000; break; }
+                    b.make(m);
+                }
             }
-        }
-        check("all " + Book.lineCount() + " book lines legal", bookOk);
+        } catch (java.io.IOException e) { hits = -1000000; }
+        check("book answers " + hits + " of " + probes + " theory positions", hits >= probes * 95 / 100);
+        Book.reset();
 
         // tactics
         Search s = new Search(18);
@@ -110,10 +118,8 @@ public class EngineTest {
                 if (b.legalMoves(l) == 0) { res = b.inCheck() ? (b.side == 0 ? "0-1" : "1-0") : "1/2-1/2"; break; }
                 if (b.half >= 100 || b.repetitionCount() >= 3 || b.insufficientMaterial()) { res = "1/2-1/2"; break; }
                 int m = 0;
-                if (ply < 16) {
-                    String bk = Book.probe(ms.toString().trim());
-                    if (bk != null) m = b.parseUci(bk);
-                }
+                if (ply == 0) Book.reset();
+                m = Book.probe(b);
                 if (m == 0) m = s.think(b, 60, 60, g % 2 == 0 ? 0 : 20, false);
                 ms.append(Board.moveToUci(m)).append(' ');
                 b.make(m);

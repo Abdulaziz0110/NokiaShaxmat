@@ -122,7 +122,26 @@ public final class Eval {
     private static final int[] PASSED_MG = {0, 5, 10, 15, 30, 50, 80, 0};
     private static final int[] PASSED_EG = {0, 10, 20, 35, 60, 100, 160, 0};
 
+    /** 1 when a square difference (target - king + 119) lies in the 3x3 king zone. */
+    private static final int[] KZ = new int[240];
+    /** Chebyshev distance by square difference (a - b + 119). */
+    private static final int[] DIST = new int[240];
+    /** king attack weight per attacker type (N, B, R, Q) */
+    private static final int[] ATT_W = {0, 0, 20, 20, 40, 80, 0, 0};
+    /** share of the attack weight that counts, by number of attackers (percent) */
+    private static final int[] ATT_SCALE = {0, 0, 50, 75, 88, 94, 97, 99, 100, 100, 100, 100, 100, 100, 100, 100, 100};
+    /** passed pawn: king distance factor by rank */
+    private static final int[] PASS_K = {0, 0, 0, 1, 2, 4, 6, 0};
+
     static {
+        for (int dr = -7; dr <= 7; dr++) {
+            for (int df = -7; df <= 7; df++) {
+                int i = 119 + dr * 16 + df;
+                int adr = dr < 0 ? -dr : dr, adf = df < 0 ? -df : df;
+                DIST[i] = adr > adf ? adr : adf;
+                if (adr <= 1 && adf <= 1) KZ[i] = 1;
+            }
+        }
         for (int t = 1; t <= 6; t++) {
             for (int s = 0; s < 128; s++) {
                 if ((s & 0x88) != 0) continue;
@@ -155,7 +174,9 @@ public final class Eval {
             minRank0[i] = -1; minRank1[i] = 8;
             whiteMin[i] = 8; blackMax[i] = -1;
         }
-        int bishops0 = 0, bishops1 = 0;
+        int bishops0 = 0, bishops1 = 0, queens0 = 0, queens1 = 0;
+        int att0 = 0, att1 = 0, attW0 = 0, attW1 = 0;
+        int k0 = b.king[0], k1 = b.king[1];
         int[] s = b.sq;
         for (int k = 0; k < 32; k++) {
             int c = k >> 4, idx = k & 15;
@@ -173,6 +194,8 @@ public final class Eval {
                 if (r > blackMax[f]) blackMax[f] = r;
             } else if (p == 3) bishops0++;
             else if (p == 11) bishops1++;
+            else if (p == 5) queens0++;
+            else if (p == 13) queens1++;
         }
         if (bishops0 >= 2) { mgS += 30; egS += 50; }
         if (bishops1 >= 2) { mgS -= 30; egS -= 50; }
@@ -195,7 +218,9 @@ public final class Eval {
                 if (passed) {
                     mgS += PASSED_MG[r];
                     egS += PASSED_EG[r];
-                    if (s[q + 16] != 0) egS -= PASSED_EG[r] / 3;
+                    int fr = q + 16;
+                    if (s[fr] != 0) egS -= PASSED_EG[r] / 3;
+                    egS += (DIST[fr - k1 + 119] * 5 - DIST[fr - k0 + 119] * 2) * PASS_K[r];
                 }
             } else if (p == 9) {
                 if (pawnFiles1[f - 1] == 0 && pawnFiles1[f + 1] == 0) { mgS += 12; egS += 18; }
@@ -208,17 +233,68 @@ public final class Eval {
                     int rr = 7 - r;
                     mgS -= PASSED_MG[rr];
                     egS -= PASSED_EG[rr];
-                    if (s[q - 16] != 0) egS += PASSED_EG[rr] / 3;
+                    int fr = q - 16;
+                    if (s[fr] != 0) egS += PASSED_EG[rr] / 3;
+                    egS -= (DIST[fr - k0 + 119] * 5 - DIST[fr - k1 + 119] * 2) * PASS_K[rr];
                 }
-            } else if (p == 4 || p == 12) {
-                int sign = p == 4 ? 1 : -1;
-                int own = p == 4 ? pawnFiles0[f] : pawnFiles1[f];
-                int opp = p == 4 ? pawnFiles1[f] : pawnFiles0[f];
-                if (own == 0) {
-                    mgS += sign * (opp == 0 ? 25 : 12);
-                    egS += sign * (opp == 0 ? 10 : 5);
+            } else if (p != 6 && p != 14) {
+                // mobility (squares not held by own pieces nor hit by enemy pawns) and king zone attacks
+                int t = p & 7;
+                int ek = c == 0 ? k1 : k0;
+                int cnt = 0, hits = 0;
+                if (t == 2) {
+                    for (int i = 0; i < 8; i++) {
+                        int to = q + Board.N_OFF[i];
+                        if ((to & 0x88) != 0) continue;
+                        int o = s[to];
+                        if (o != 0 && (o >> 3) == c) continue;
+                        if (!pawnHit(s, to, c)) cnt++;
+                        hits += KZ[to - ek + 119];
+                    }
+                } else {
+                    int d0 = t == 3 ? 4 : 0, d1 = t == 4 ? 4 : 8;
+                    for (int i = d0; i < d1; i++) {
+                        int d = Board.K_OFF[i];
+                        int to = q + d;
+                        while ((to & 0x88) == 0) {
+                            int o = s[to];
+                            if (o != 0 && (o >> 3) == c) break;
+                            if (!pawnHit(s, to, c)) cnt++;
+                            hits += KZ[to - ek + 119];
+                            if (o != 0) break;
+                            to += d;
+                        }
+                    }
+                }
+                int mm, me;
+                if (t == 2) { mm = (cnt - 4) * 4; me = (cnt - 4) * 4; }
+                else if (t == 3) { mm = (cnt - 6) * 5; me = (cnt - 6) * 5; }
+                else if (t == 4) { mm = (cnt - 7) * 2; me = (cnt - 7) * 4; }
+                else { mm = cnt - 13; me = (cnt - 13) * 2; }
+                if (c == 0) {
+                    mgS += mm; egS += me;
+                    if (hits > 0) { att0++; attW0 += ATT_W[t]; }
+                } else {
+                    mgS -= mm; egS -= me;
+                    if (hits > 0) { att1++; attW1 += ATT_W[t]; }
+                }
+                if (t == 4) {
+                    int sign = c == 0 ? 1 : -1;
+                    int own = c == 0 ? pawnFiles0[f] : pawnFiles1[f];
+                    int opp = c == 0 ? pawnFiles1[f] : pawnFiles0[f];
+                    if (own == 0) {
+                        mgS += sign * (opp == 0 ? 25 : 12);
+                        egS += sign * (opp == 0 ? 10 : 5);
+                    }
                 }
             }
+        }
+        {
+            int a0 = attW0 * ATT_SCALE[att0] / 100;
+            if (queens0 == 0) a0 /= 2;
+            int a1 = attW1 * ATT_SCALE[att1] / 100;
+            if (queens1 == 0) a1 /= 2;
+            mgS += a0 - a1;
         }
         for (int f = 1; f <= 8; f++) {
             if (pawnFiles0[f] > 1) { mgS -= 10 * (pawnFiles0[f] - 1); egS -= 20 * (pawnFiles0[f] - 1); }
@@ -238,6 +314,16 @@ public final class Eval {
 
         // +10 tempo for the side to move
         return b.side == Board.WHITE ? score + 10 : -score + 10;
+    }
+
+    /** true when square to is attacked by a pawn of the side opposite to c */
+    private static boolean pawnHit(int[] s, int to, int c) {
+        if (c == 0) {
+            int a = to + 15, b = to + 17;
+            return ((a & 0x88) == 0 && s[a] == 9) || ((b & 0x88) == 0 && s[b] == 9);
+        }
+        int a = to - 15, b = to - 17;
+        return ((a & 0x88) == 0 && s[a] == 1) || ((b & 0x88) == 0 && s[b] == 1);
     }
 
     private int pawnFiles0Total() {

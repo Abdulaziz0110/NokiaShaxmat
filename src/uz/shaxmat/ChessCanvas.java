@@ -193,11 +193,7 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
     private void startBot() {
         stopEngine();
         snapshot.copyFrom(game.board);
-        int preset = 0;
-        if (game.moveCount() < 20) {
-            String bm = Book.probe(game.uciHistory());
-            if (bm != null) preset = game.board.parseUci(bm);
-        }
+        int preset = Book.probe(game.board);
         int lv = store.level;
         if (store.clockMin > 0) {
             // blitz: full strength, thinking time taken from the clock
@@ -384,6 +380,7 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         }
         stopEngine();
         game.undo(userTurn() ? 2 : 1);
+        Book.reset();
         if (game.moveCount() < minCount) game.reset();
         selected = -1;
         targetCount = 0;
@@ -429,6 +426,7 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         message = null;
         lastEvalValid = false;
         gameOverShown = false;
+        Book.reset();
         cursor = color == 0 ? 0x14 : 0x64;
         digitCount = 0;
         store.remainMs = store.clockMin * 60000;

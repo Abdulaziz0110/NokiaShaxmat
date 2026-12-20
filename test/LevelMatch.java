@@ -23,7 +23,7 @@ public class LevelMatch {
                 boolean aMove = (b.side == 0) == aWhite;
                 int lv = aMove ? la : lb;
                 int m = 0;
-                if (ply < 12) { String bk = Book.probe(hist.toString().trim()); if (bk != null) m = b.parseUci(bk); }
+                if (ply == 0) Book.reset(); m = Book.probe(b);
                 if (m == 0) m = (aMove ? sa : sb).think(b, Math.max(10, TIME[lv] / scale), DEPTH[lv], NOISE[lv], false);
                 hist.append(Board.moveToUci(m)).append(' ');
                 b.make(m);

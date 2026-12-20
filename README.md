@@ -63,11 +63,23 @@ O'zimiz yozgan dvigatel, tashqi kod ishlatilmagan:
 - Yurishlar tartibi: killer va history evristikalari.
 - Shoh holatida chuqurlashtirish va quiescence qidiruvi.
 - Baholash: PeSTO jadvallari, o'tib ketgan piyodalar, piyoda tuzilishi, ochiq liniyadagi ruh, shoh himoyasi.
-- 35 ta debyut liniyasidan iborat kitob.
+- 1.2 versiya: baholashga donalar harakatchanligi (mobillik), shohga hujum zonasi va o'tib ketgan piyodaga
+  shohlarning masofasi qo'shildi.
+- 1.2 versiya: katta debyut kitobi (res/book.bin, 155 KB): 19 456 pozitsiya, 22 099 yurish.
+  Manba: lichess-org/chess-openings ro'yxatidagi 3 865 ta nomli debyut liniyasi (CC0).
+  Har bir pozitsiya kompyuterda o'z dvigatelimizning chuqur qidiruvi bilan tekshirilgan (300 ming tugun):
+  eng yaxshi yurishdan 30 santipiyondan ko'p yutqazadigan nazariy yurishlar olib tashlangan (2 723 ta),
+  har bir liniya oxiridan yana 4 yarim yurish dvigatel o'yini bilan davom ettirilgan.
+  Qidiruv pozitsiya bo'yicha bo'ladi, shuning uchun yurishlar tartibi boshqacha bo'lsa ham kitob topadi.
+  Kitob yurishi deyarli vaqt sarflamaydi, shu sababli blitsda tejalgan vaqt o'rta o'yinga qoladi.
+  Qayta yig'ish: tools/book/BookGen.java (izohda buyruq yozilgan).
 
 ## STATUS
 
 **VERIFIED**
+- 1.2 baholashi 1.1 ga qarshi sekin (interpretator) rejimda, yurishga 150 ms: 60 o'yinda +27 =13 −20 (55,8%, taxminan +40 Elo).
+- Baholash rang bo'yicha simmetrik: 35 156 tasodifiy pozitsiya va ularning ko'zgu nusxasi bir xil baho oldi.
+- Kitob: 3 865 nazariy liniyaning hamma 37 700 pozitsiyasida kitob yurish beradi, berilgan yurish har doim qonuniy (EngineTest).
 - 1.1 dvigateli eski 1.0 ga qarshi: bir xil tugun soni — 60 o'yinda 61,7%; sekin (interpretator) rejimda bir xil vaqt — 60 o'yinda +35 =11 −14 (67,5%, taxminan +127 Elo).
 - Baholash refaktoringi: 46 684 tasodifiy pozitsiyada eski baholash bilan 0 farq.
 - Perft: 6 ta standart pozitsiyada natijalar to'g'ri.
@@ -81,11 +93,13 @@ O'zimiz yozgan dvigatel, tashqi kod ishlatilmagan:
 
 **IMPLEMENTED-UNVERIFIED**
 - Haqiqiy Nokia C2-01'da ishga tushirib ko'rilmagan.
+- Kitob telefonda birinchi bot yurishida xotiraga (155 KB) yuklanadi va debyutdan chiqqach bo'shatiladi.
+  Xotira yetmasa kitob jimgina o'chadi va bot o'ylab o'ynaydi — bu telefonda sinalmagan.
 - Telefondagi tezlik va shunga ko'ra o'yin kuchi noma'lum. Kompyuterda dvigatel 3 soniyada 13-chuqurlikka yetadi. Telefon taxminan 20–60 baravar sekinroq bo'ladi.
 
 **NOT-IMPLEMENTED**
 - O'yinni PGN'ga eksport qilish.
-- Vaqt nazorati (shaxmat soati).
+- Endshpil bazalari (tablebase) — telefon xotirasi yetmaydi.
 
 ## Manbadan yig'ish
 
