@@ -26,18 +26,19 @@ public final class Board {
     public final int[] pcount = new int[2];
     private final int[] pidx = new int[128];
     public long hash;
-    public final int[] mg = new int[2];
-    public final int[] eg = new int[2];
-    public int phase;
 
     // undo / history
     public int hisPly;
     public final long[] hashHist = new long[MAX_HIST];
-    private final int[] uMove = new int[MAX_HIST];
-    private final int[] uCapt = new int[MAX_HIST];
+    final int[] uMove = new int[MAX_HIST];
+    final int[] uCapt = new int[MAX_HIST];
+    final int[] uPiece = new int[MAX_HIST]; // piece that moved, before promotion
     private final int[] uCastle = new int[MAX_HIST];
     private final int[] uEp = new int[MAX_HIST];
     private final int[] uHalf = new int[MAX_HIST];
+    private final boolean[] uChk = new boolean[MAX_HIST];
+    /** true when the side to move is in check; kept up to date by make/unmake */
+    private boolean chk;
 
     // ---------- static tables ----------
     public static final int[] N_OFF = {33, 31, 18, 14, -33, -31, -18, -14};
@@ -50,6 +51,14 @@ public final class Board {
     public static final long[] Z_EP = new long[8];
     public static final long Z_SIDE;
 
+    /** Step from square b towards square a, indexed by a - b + 119 (0 = not on one line). */
+    static final int[] DIR = new int[240];
+    /** true at a - b + 119 when a knight on b attacks a */
+    static final boolean[] KN = new boolean[240];
+
+    /** Piece codes (bit p) that could attack a from b on an empty board, indexed by a - b + 119. */
+    static final int[] ATT = new int[240];
+
     /** castle-right mask per square: rights kept = castle & CASTLE_MASK[sq] */
     static final int[] CASTLE_MASK = new int[128];
 
@@ -60,6 +69,20 @@ public final class Board {
         for (int i = 0; i < 8; i++) { s = next(s); Z_EP[i] = s; }
         s = next(s);
         Z_SIDE = s;
+        for (int i = 0; i < 8; i++) {
+            KN[119 + N_OFF[i]] = true;
+            for (int k = 1; k < 8; k++) DIR[119 + K_OFF[i] * k] = K_OFF[i];
+        }
+        for (int i = 0; i < 8; i++) {
+            int bn = (1 << KNIGHT) * 257, bq = (1 << QUEEN) * 257, bk = (1 << KING) * 257;
+            int line = bq | (1 << (i < 4 ? ROOK : BISHOP)) * 257;
+            ATT[119 + N_OFF[i]] |= bn;
+            for (int k = 1; k < 8; k++) ATT[119 + K_OFF[i] * k] |= k == 1 ? line | bk : line;
+        }
+        ATT[119 + 15] |= 1 << PAWN;
+        ATT[119 + 17] |= 1 << PAWN;
+        ATT[119 - 15] |= 1 << (PAWN | 8);
+        ATT[119 - 17] |= 1 << (PAWN | 8);
         for (int i = 0; i < 128; i++) CASTLE_MASK[i] = 15;
         CASTLE_MASK[0] = 15 & ~2;    // a1
         CASTLE_MASK[7] = 15 & ~1;    // h1
@@ -112,8 +135,6 @@ public final class Board {
     /** Recompute king squares, hash and incremental evaluation from scratch. */
     public void recompute() {
         rebuildLists();
-        mg[0] = mg[1] = eg[0] = eg[1] = 0;
-        phase = 0;
         hash = 0;
         for (int s = 0; s < 128; s++) {
             if ((s & 0x88) != 0) continue;
@@ -121,14 +142,12 @@ public final class Board {
             if (p == EMPTY) continue;
             int c = color(p);
             if (type(p) == KING) king[c] = s;
-            mg[c] += Eval.PST_MG[p * 128 + s];
-            eg[c] += Eval.PST_EG[p * 128 + s];
-            phase += Eval.PHASE_INC[type(p)];
             hash ^= Z_PIECE[p * 128 + s];
         }
         if (side == BLACK) hash ^= Z_SIDE;
         hash ^= Z_CASTLE[castle];
         if (ep >= 0) hash ^= Z_EP[ep & 7];
+        chk = attacked(king[side], side ^ 1);
     }
 
     public void copyFrom(Board o) {
@@ -137,6 +156,7 @@ public final class Board {
         castle = o.castle;
         ep = o.ep;
         half = o.half;
+        chk = o.chk;
         fullMove = o.fullMove;
         king[0] = o.king[0];
         king[1] = o.king[1];
@@ -146,16 +166,15 @@ public final class Board {
         pcount[1] = o.pcount[1];
         System.arraycopy(o.pidx, 0, pidx, 0, 128);
         hash = o.hash;
-        mg[0] = o.mg[0]; mg[1] = o.mg[1];
-        eg[0] = o.eg[0]; eg[1] = o.eg[1];
-        phase = o.phase;
         hisPly = o.hisPly;
         System.arraycopy(o.hashHist, 0, hashHist, 0, hisPly);
         System.arraycopy(o.uMove, 0, uMove, 0, hisPly);
         System.arraycopy(o.uCapt, 0, uCapt, 0, hisPly);
+        System.arraycopy(o.uPiece, 0, uPiece, 0, hisPly);
         System.arraycopy(o.uCastle, 0, uCastle, 0, hisPly);
         System.arraycopy(o.uEp, 0, uEp, 0, hisPly);
         System.arraycopy(o.uHalf, 0, uHalf, 0, hisPly);
+        System.arraycopy(o.uChk, 0, uChk, 0, hisPly);
     }
 
     /** Parse FEN. Returns false on malformed input (board then reset to start). */
@@ -213,55 +232,65 @@ public final class Board {
 
     // ---------- attacks ----------
     public boolean attacked(int s, int by) {
-        int pawn = PAWN | (by << 3);
-        if (by == WHITE) {
-            int a = s - 15, b = s - 17;
-            if ((a & 0x88) == 0 && sq[a] == pawn) return true;
-            if ((b & 0x88) == 0 && sq[b] == pawn) return true;
-        } else {
-            int a = s + 15, b = s + 17;
-            if ((a & 0x88) == 0 && sq[a] == pawn) return true;
-            if ((b & 0x88) == 0 && sq[b] == pawn) return true;
-        }
-        int kn = KNIGHT | (by << 3);
-        for (int i = 0; i < 8; i++) {
-            int t = s + N_OFF[i];
-            if ((t & 0x88) == 0 && sq[t] == kn) return true;
-        }
-        int kg = KING | (by << 3);
-        for (int i = 0; i < 8; i++) {
-            int t = s + K_OFF[i];
-            if ((t & 0x88) == 0 && sq[t] == kg) return true;
-        }
-        int bi = BISHOP | (by << 3), qu = QUEEN | (by << 3), ro = ROOK | (by << 3);
-        for (int i = 0; i < 4; i++) {
-            int d = B_OFF[i];
-            int t = s + d;
-            while ((t & 0x88) == 0) {
-                int p = sq[t];
-                if (p != EMPTY) {
-                    if (p == bi || p == qu) return true;
-                    break;
-                }
-                t += d;
-            }
-        }
-        for (int i = 0; i < 4; i++) {
-            int d = R_OFF[i];
-            int t = s + d;
-            while ((t & 0x88) == 0) {
-                int p = sq[t];
-                if (p != EMPTY) {
-                    if (p == ro || p == qu) return true;
-                    break;
-                }
-                t += d;
-            }
+        int[] bd = sq, pl = plist[by], at = ATT;
+        for (int i = pcount[by] - 1; i >= 0; i--) {
+            int a = pl[i];
+            int x = s - a + 119;
+            int p = bd[a];
+            if ((at[x] >> p & 1) == 0) continue;
+            int t = p & 7;
+            if (t < BISHOP || t == KING) return true;
+            int d = DIR[x];
+            int q = a + d;
+            while (q != s && bd[q] == EMPTY) q += d;
+            if (q == s) return true;
         }
         return false;
     }
 
-    public boolean inCheck() { return attacked(king[side], side ^ 1); }
+    public boolean inCheck() { return chk; }
+
+    /** The first piece seen from square k in direction d is a slider of colour 'by' moving along d. */
+    private boolean sliderFrom(int k, int d, int by) {
+        int t = k + d;
+        while ((t & 0x88) == 0) {
+            int p = sq[t];
+            if (p != EMPTY) {
+                if (p >> 3 != by) return false;
+                int ty = p & 7;
+                if (ty == QUEEN) return true;
+                boolean straight = d == 1 || d == -1 || d == 16 || d == -16;
+                return ty == (straight ? ROOK : BISHOP);
+            }
+            t += d;
+        }
+        return false;
+    }
+
+    /** After a move of piece p (already on 'to', 'fr' empty): does it attack the enemy king on k? */
+    private boolean moveChecks(int p, int fr, int to, int k, int us) {
+        int i = k - to + 119;
+        int ty = p & 7;
+        if (ty == PAWN) {
+            int df = k - to;
+            if (us == WHITE ? (df == 15 || df == 17) : (df == -15 || df == -17)) return true;
+        } else if (ty == KNIGHT) {
+            if (KN[i]) return true;
+        } else if (ty != KING) {
+            int d = DIR[i];
+            if (d != 0) {
+                boolean straight = d == 1 || d == -1 || d == 16 || d == -16;
+                if (ty == QUEEN || ty == (straight ? ROOK : BISHOP)) {
+                    int t = to + d;
+                    while (t != k && sq[t] == EMPTY) t += d;
+                    if (t == k) return true;
+                }
+            }
+        }
+        // discovered check through the square just left
+        int d = DIR[fr - k + 119];
+        return d != 0 && sliderFrom(k, d, us);
+    }
 
     // ---------- static exchange evaluation ----------
     /** Piece values for exchange evaluation. */
@@ -272,56 +301,26 @@ public final class Board {
 
     /** Square of the least valuable piece of colour 'by' attacking s (with current occupancy), or -1. */
     private int leastAttacker(int s, int by) {
-        int pawn = PAWN | (by << 3);
-        if (by == WHITE) {
-            int a = s - 15, b = s - 17;
-            if ((a & 0x88) == 0 && sq[a] == pawn) return a;
-            if ((b & 0x88) == 0 && sq[b] == pawn) return b;
-        } else {
-            int a = s + 15, b = s + 17;
-            if ((a & 0x88) == 0 && sq[a] == pawn) return a;
-            if ((b & 0x88) == 0 && sq[b] == pawn) return b;
-        }
-        int kn = KNIGHT | (by << 3);
-        for (int i = 0; i < 8; i++) {
-            int t = s + N_OFF[i];
-            if ((t & 0x88) == 0 && sq[t] == kn) return t;
-        }
-        int bi = BISHOP | (by << 3), qu = QUEEN | (by << 3), ro = ROOK | (by << 3);
-        int bestSq = -1, bestVal = 100000;
-        for (int i = 0; i < 4; i++) {
-            int d = B_OFF[i];
-            int t = s + d;
-            while ((t & 0x88) == 0) {
-                int p = sq[t];
-                if (p != EMPTY) {
-                    if (p == bi) return t;
-                    if (p == qu && SEE_VAL[QUEEN] < bestVal) { bestVal = SEE_VAL[QUEEN]; bestSq = t; }
-                    break;
-                }
-                t += d;
+        int[] bd = sq, pl = plist[by], at = ATT;
+        int best = -1, bestType = 7;
+        for (int i = pcount[by] - 1; i >= 0; i--) {
+            int a = pl[i];
+            int x = s - a + 119;
+            int p = bd[a]; // 0 when see() has taken the piece off the board
+            if ((at[x] >> p & 1) == 0) continue;
+            int t = p & 7;
+            if (t >= bestType) continue;
+            if (t >= BISHOP && t <= QUEEN) {
+                int d = DIR[x];
+                int q = a + d;
+                while (q != s && bd[q] == EMPTY) q += d;
+                if (q != s) continue;
             }
+            best = a;
+            if (t == PAWN) return a;
+            bestType = t;
         }
-        for (int i = 0; i < 4; i++) {
-            int d = R_OFF[i];
-            int t = s + d;
-            while ((t & 0x88) == 0) {
-                int p = sq[t];
-                if (p != EMPTY) {
-                    if (p == ro && SEE_VAL[ROOK] < bestVal) { bestVal = SEE_VAL[ROOK]; bestSq = t; }
-                    else if (p == qu && SEE_VAL[QUEEN] < bestVal) { bestVal = SEE_VAL[QUEEN]; bestSq = t; }
-                    break;
-                }
-                t += d;
-            }
-        }
-        if (bestSq >= 0) return bestSq;
-        int kg = KING | (by << 3);
-        for (int i = 0; i < 8; i++) {
-            int t = s + K_OFF[i];
-            if ((t & 0x88) == 0 && sq[t] == kg) return t;
-        }
-        return -1;
+        return best;
     }
 
     /**
@@ -330,14 +329,14 @@ public final class Board {
      * Quiet moves give 0 or a negative value when the moved piece can be won.
      */
     public int see(int m) {
-        int fr = from(m), to = to(m), fl = flags(m), pr = promo(m);
+        int fr = (m & 127), to = (m >> 7 & 127), fl = (m >> 17 & 15), pr = (m >> 14 & 7);
         int mover = sq[fr];
         if (mover == EMPTY) return 0;
-        int us = color(mover);
+        int us = (mover >> 3);
         int n = 0;
-        int victim = (fl & F_EP) != 0 ? PAWN : type(sq[to]);
+        int victim = (fl & F_EP) != 0 ? PAWN : (sq[to] & 7);
         seeGain[0] = SEE_VAL[victim];
-        int attackerVal = SEE_VAL[type(mover)];
+        int attackerVal = SEE_VAL[(mover & 7)];
         if (pr != 0) {
             seeGain[0] += SEE_VAL[pr] - SEE_VAL[PAWN];
             attackerVal = SEE_VAL[pr];
@@ -359,8 +358,8 @@ public final class Board {
             int a = leastAttacker(to, side2);
             if (a < 0) break;
             int ap = sq[a];
-            if (type(ap) == KING && leastAttacker(to, side2 ^ 1) >= 0) break; // king cannot capture into a defended square
-            attackerVal = SEE_VAL[type(ap)];
+            if ((ap & 7) == KING && leastAttacker(to, side2 ^ 1) >= 0) break; // king cannot capture into a defended square
+            attackerVal = SEE_VAL[(ap & 7)];
             seeSq[n] = a; seePc[n] = ap; n++; sq[a] = EMPTY;
             side2 ^= 1;
             if (d >= 30) break;
@@ -376,99 +375,134 @@ public final class Board {
 
 
     // ---------- move generation (pseudo-legal) ----------
-    /** Appends moves to list starting at index n; returns new end. */
-    public int genMoves(int[] list, int n, boolean capturesOnly) {
+    public static final int GEN_ALL = 3, GEN_CAPTURES = 1, GEN_QUIETS = 2;
+
+    /**
+     * Appends moves to list starting at index n; returns new end.
+     * GEN_CAPTURES: captures and queen promotions. GEN_QUIETS: everything else. GEN_ALL: both.
+     */
+    public int genMoves(int[] list, int n, int mode) {
         int us = side, them = us ^ 1;
+        boolean caps = (mode & GEN_CAPTURES) != 0, quiets = (mode & GEN_QUIETS) != 0;
         int[] pl = plist[us];
         int cnt = pcount[us];
+        int[] bd = sq;
         for (int k = 0; k < cnt; k++) {
             int s = pl[k];
-            int p = sq[s];
-            int t = type(p);
+            int t = bd[s] & 7;
             if (t == PAWN) {
-                n = genPawn(list, n, s, us, capturesOnly);
-            } else if (t == KNIGHT) {
-                n = genLeaper(list, n, s, N_OFF, them, capturesOnly);
-            } else if (t == KING) {
-                n = genLeaper(list, n, s, K_OFF, them, capturesOnly);
-                if (!capturesOnly) n = genCastle(list, n, us);
-            } else {
-                if (t == BISHOP || t == QUEEN) n = genSlider(list, n, s, B_OFF, them, capturesOnly);
-                if (t == ROOK || t == QUEEN) n = genSlider(list, n, s, R_OFF, them, capturesOnly);
+                n = genPawn(list, n, s, us, caps, quiets);
+                continue;
             }
-        }
-        return n;
-    }
-
-    private int genLeaper(int[] list, int n, int s, int[] off, int them, boolean capOnly) {
-        for (int i = 0; i < 8; i++) {
-            int t = s + off[i];
-            if ((t & 0x88) != 0) continue;
-            int q = sq[t];
-            if (q == EMPTY) {
-                if (!capOnly) list[n++] = move(s, t, 0, 0);
-            } else if (color(q) == them) {
-                list[n++] = move(s, t, 0, F_CAPTURE);
-            }
-        }
-        return n;
-    }
-
-    private int genSlider(int[] list, int n, int s, int[] off, int them, boolean capOnly) {
-        for (int i = 0; i < 4; i++) {
-            int d = off[i];
-            int t = s + d;
-            while ((t & 0x88) == 0) {
-                int q = sq[t];
-                if (q == EMPTY) {
-                    if (!capOnly) list[n++] = move(s, t, 0, 0);
-                } else {
-                    if (color(q) == them) list[n++] = move(s, t, 0, F_CAPTURE);
-                    break;
+            if (t == KNIGHT || t == KING) {
+                int[] off = t == KNIGHT ? N_OFF : K_OFF;
+                for (int i = 0; i < 8; i++) {
+                    int to = s + off[i];
+                    if ((to & 0x88) != 0) continue;
+                    int q = bd[to];
+                    if (q == EMPTY) {
+                        if (quiets) list[n++] = s | (to << 7);
+                    } else if (caps && (q >> 3) == them) {
+                        list[n++] = s | (to << 7) | (F_CAPTURE << 17);
+                    }
                 }
-                t += d;
+                if (quiets && t == KING && castle != 0) n = genCastle(list, n, us);
+                continue;
+            }
+            int i1 = t == ROOK ? 4 : 8;
+            for (int i = t == BISHOP ? 4 : 0; i < i1; i++) {
+                int d = K_OFF[i];
+                int to = s + d;
+                while ((to & 0x88) == 0) {
+                    int q = bd[to];
+                    if (q == EMPTY) {
+                        if (quiets) list[n++] = s | (to << 7);
+                    } else {
+                        if (caps && (q >> 3) == them) list[n++] = s | (to << 7) | (F_CAPTURE << 17);
+                        break;
+                    }
+                    to += d;
+                }
             }
         }
         return n;
     }
 
-    private int addPawnMove(int[] list, int n, int s, int t, int flags, boolean promoRank, boolean capOnly) {
-        if (promoRank) {
-            list[n++] = move(s, t, QUEEN, flags);
-            if (!capOnly) {
-                list[n++] = move(s, t, KNIGHT, flags);
-                list[n++] = move(s, t, ROOK, flags);
-                list[n++] = move(s, t, BISHOP, flags);
-            }
-        } else {
-            list[n++] = move(s, t, 0, flags);
-        }
-        return n;
-    }
-
-    private int genPawn(int[] list, int n, int s, int us, boolean capOnly) {
+    private int genPawn(int[] list, int n, int s, int us, boolean caps, boolean quiets) {
         int dir = us == WHITE ? 16 : -16;
-        int startRank = us == WHITE ? 1 : 6;
-        int lastRank = us == WHITE ? 7 : 0;
         int t = s + dir;
-        boolean promo = (t >> 4) == lastRank;
-        if ((t & 0x88) == 0 && sq[t] == EMPTY) {
-            if (!capOnly || promo) n = addPawnMove(list, n, s, t, 0, promo, capOnly);
-            if (!capOnly && (s >> 4) == startRank && sq[t + dir] == EMPTY) {
-                list[n++] = move(s, t + dir, 0, F_DOUBLE);
+        boolean promo = us == WHITE ? t >= 112 : t < 16;
+        if (sq[t] == EMPTY) {
+            if (promo) {
+                n = addPromotions(list, n, s, t, 0, caps, quiets);
+            } else if (quiets) {
+                list[n++] = s | (t << 7);
+                if ((s >> 4) == (us == WHITE ? 1 : 6) && sq[t + dir] == EMPTY) {
+                    list[n++] = s | ((t + dir) << 7) | (F_DOUBLE << 17);
+                }
             }
         }
         for (int k = -1; k <= 1; k += 2) {
             int c = t + k;
             if ((c & 0x88) != 0) continue;
             int q = sq[c];
-            if (q != EMPTY && color(q) != us) {
-                n = addPawnMove(list, n, s, c, F_CAPTURE, promo, capOnly);
-            } else if (c == ep) {
-                list[n++] = move(s, c, 0, F_CAPTURE | F_EP);
+            if (q != EMPTY) {
+                if ((q >> 3) == us) continue;
+                if (promo) n = addPromotions(list, n, s, c, F_CAPTURE, caps, quiets);
+                else if (caps) list[n++] = s | (c << 7) | (F_CAPTURE << 17);
+            } else if (c == ep && caps) {
+                list[n++] = s | (c << 7) | ((F_CAPTURE | F_EP) << 17);
             }
         }
         return n;
+    }
+
+    private static int addPromotions(int[] list, int n, int s, int t, int flags, boolean caps, boolean quiets) {
+        if (caps) list[n++] = move(s, t, QUEEN, flags);
+        if (quiets) {
+            list[n++] = move(s, t, KNIGHT, flags);
+            list[n++] = move(s, t, ROOK, flags);
+            list[n++] = move(s, t, BISHOP, flags);
+        }
+        return n;
+    }
+
+    /** Is m (a legal move of some other position, e.g. from the hash table) pseudo-legal here? Castling: no. */
+    public boolean isPseudoLegal(int m) {
+        int fr = m & 127, to = (m >> 7) & 127, pr = (m >> 14) & 7, fl = (m >> 17) & 15;
+        if (((fr | to) & 0x88) != 0 || (fl & F_CASTLE) != 0) return false;
+        int p = sq[fr], q = sq[to];
+        if (p == EMPTY || (p >> 3) != side) return false;
+        int t = p & 7;
+        if (t == PAWN) {
+            int dir = side == WHITE ? 16 : -16;
+            boolean last = side == WHITE ? to >= 112 : to < 16;
+            if (last != (pr != 0)) return false;
+            if ((fl & F_CAPTURE) == 0) {
+                if (q != EMPTY) return false;
+                if ((fl & F_DOUBLE) != 0) {
+                    return to == fr + 2 * dir && (fr >> 4) == (side == WHITE ? 1 : 6) && sq[fr + dir] == EMPTY;
+                }
+                return to == fr + dir;
+            }
+            int df = to - fr - dir;
+            if (df != 1 && df != -1) return false;
+            if ((fl & F_EP) != 0) return to == ep && q == EMPTY;
+            return q != EMPTY && (q >> 3) != side;
+        }
+        if (pr != 0 || (fl & ~F_CAPTURE) != 0) return false;
+        if (((fl & F_CAPTURE) != 0) != (q != EMPTY)) return false;
+        if (q != EMPTY && (q >> 3) == side) return false;
+        int x = to - fr + 119;
+        if ((ATT[x] >> p & 1) == 0) return false;
+        if (t == KNIGHT || t == KING) return true;
+        int d = DIR[x];
+        int s = fr + d;
+        while (s != to) {
+            if (sq[s] != EMPTY) return false;
+            s += d;
+        }
+        return true;
     }
 
     private int genCastle(int[] list, int n, int us) {
@@ -492,14 +526,14 @@ public final class Board {
 
     // ---------- make / unmake ----------
     private void addPiece(int s) {
-        int c = color(sq[s]);
+        int c = (sq[s] >> 3);
         int k = pcount[c]++;
         plist[c][k] = s;
         pidx[s] = k;
     }
 
     private void delPiece(int s) {
-        int c = color(sq[s]);
+        int c = (sq[s] >> 3);
         int k = pidx[s];
         int last = plist[c][--pcount[c]];
         plist[c][k] = last;
@@ -519,37 +553,30 @@ public final class Board {
     private void put(int s, int p) {
         sq[s] = p;
         addPiece(s);
-        int c = color(p);
-        int i = p * 128 + s;
-        mg[c] += Eval.PST_MG[i];
-        eg[c] += Eval.PST_EG[i];
-        phase += Eval.PHASE_INC[type(p)];
-        hash ^= Z_PIECE[i];
+        hash ^= Z_PIECE[p * 128 + s];
     }
 
     private void remove(int s) {
         int p = sq[s];
         delPiece(s);
         sq[s] = EMPTY;
-        int c = color(p);
-        int i = p * 128 + s;
-        mg[c] -= Eval.PST_MG[i];
-        eg[c] -= Eval.PST_EG[i];
-        phase -= Eval.PHASE_INC[type(p)];
-        hash ^= Z_PIECE[i];
+        hash ^= Z_PIECE[p * 128 + s];
     }
 
     /** Makes a pseudo-legal move. Returns false (and undoes it) if it leaves own king in check. */
     public boolean make(int m) {
-        int fr = from(m), to = to(m), fl = flags(m), pr = promo(m);
+        int fr = (m & 127), to = (m >> 7 & 127), fl = (m >> 17 & 15), pr = (m >> 14 & 7);
         int us = side;
         hashHist[hisPly] = hash;
         uMove[hisPly] = m;
         uCastle[hisPly] = castle;
         uEp[hisPly] = ep;
         uHalf[hisPly] = half;
+        boolean wasChk = chk;
+        uChk[hisPly] = wasChk;
 
         int p = sq[fr];
+        uPiece[hisPly] = p;
         int capt = EMPTY;
         if ((fl & F_EP) != 0) {
             int cs = us == WHITE ? to - 16 : to + 16;
@@ -571,7 +598,7 @@ public final class Board {
             else if (to == 118) { remove(119); put(117, ROOK | 8); }
             else if (to == 114) { remove(112); put(115, ROOK | 8); }
         }
-        if (type(p) == KING) king[us] = to;
+        if ((p & 7) == KING) king[us] = to;
 
         hash ^= Z_CASTLE[castle];
         castle &= CASTLE_MASK[fr] & CASTLE_MASK[to];
@@ -584,15 +611,27 @@ public final class Board {
             hash ^= Z_EP[ep & 7];
         }
 
-        if (type(p) == PAWN || capt != EMPTY) half = 0; else half++;
+        if ((p & 7) == PAWN || capt != EMPTY) half = 0; else half++;
         if (us == BLACK) fullMove++;
         side = us ^ 1;
         hash ^= Z_SIDE;
 
-        if (attacked(king[us], side)) {
+        // own king: only a king move, en passant, an evasion or a move off a line with the king can expose it
+        int k = king[us];
+        boolean bad;
+        if (wasChk || k == to || (fl & F_EP) != 0) {
+            bad = attacked(k, side);
+        } else {
+            int d = DIR[fr - k + 119];
+            bad = d != 0 && sliderFrom(k, d, side);
+        }
+        if (bad) {
             unmake();
             return false;
         }
+        k = king[side];
+        if ((fl & (F_EP | F_CASTLE)) != 0) chk = attacked(k, us);
+        else chk = moveChecks(sq[to], fr, to, k, us);
         return true;
     }
 
@@ -607,7 +646,7 @@ public final class Board {
     public void unmake() {
         hisPly--;
         int m = uMove[hisPly];
-        int fr = from(m), to = to(m), fl = flags(m), pr = promo(m);
+        int fr = (m & 127), to = (m >> 7 & 127), fl = (m >> 17 & 15), pr = (m >> 14 & 7);
         side ^= 1;
         int us = side;
         if (us == BLACK) fullMove--;
@@ -618,7 +657,7 @@ public final class Board {
         int orig = pr != 0 ? (PAWN | (us << 3)) : moved;
         sq[fr] = orig;
         addPiece(fr);
-        if (type(orig) == KING) king[us] = fr;
+        if ((orig & 7) == KING) king[us] = fr;
 
         int capt = uCapt[hisPly];
         if (capt != EMPTY) {
@@ -635,41 +674,14 @@ public final class Board {
         castle = uCastle[hisPly];
         ep = uEp[hisPly];
         half = uHalf[hisPly];
-        restoreIncremental(m, orig, moved, capt);
+        chk = uChk[hisPly];
         hash = hashHist[hisPly];
-    }
-
-    /** Reverse the incremental eval of a move (hash restored separately). */
-    private void restoreIncremental(int m, int orig, int moved, int capt) {
-        int fr = from(m), to = to(m), fl = flags(m);
-        int c = color(orig);
-        int iTo = moved * 128 + to, iFr = orig * 128 + fr;
-        mg[c] += Eval.PST_MG[iFr] - Eval.PST_MG[iTo];
-        eg[c] += Eval.PST_EG[iFr] - Eval.PST_EG[iTo];
-        phase += Eval.PHASE_INC[type(orig)] - Eval.PHASE_INC[type(moved)];
-        if (capt != EMPTY) {
-            int cs = (fl & F_EP) != 0 ? (c == WHITE ? to - 16 : to + 16) : to;
-            int i = capt * 128 + cs;
-            int cc = color(capt);
-            mg[cc] += Eval.PST_MG[i];
-            eg[cc] += Eval.PST_EG[i];
-            phase += Eval.PHASE_INC[type(capt)];
-        }
-        if ((fl & F_CASTLE) != 0) {
-            int rf, rt;
-            if (to == 6) { rf = 7; rt = 5; }
-            else if (to == 2) { rf = 0; rt = 3; }
-            else if (to == 118) { rf = 119; rt = 117; }
-            else { rf = 112; rt = 115; }
-            int r = ROOK | (c << 3);
-            mg[c] += Eval.PST_MG[r * 128 + rf] - Eval.PST_MG[r * 128 + rt];
-            eg[c] += Eval.PST_EG[r * 128 + rf] - Eval.PST_EG[r * 128 + rt];
-        }
     }
 
     public void makeNull() {
         hashHist[hisPly] = hash;
         uMove[hisPly] = 0;
+        uPiece[hisPly] = EMPTY;
         uCastle[hisPly] = castle;
         uEp[hisPly] = ep;
         uHalf[hisPly] = half;
@@ -715,7 +727,7 @@ public final class Board {
     /** Legal moves into list; returns count. */
     public int legalMoves(int[] list) {
         int[] tmp = new int[256];
-        int n = genMoves(tmp, 0, false);
+        int n = genMoves(tmp, 0, GEN_ALL);
         int k = 0;
         for (int i = 0; i < n; i++) {
             if (make(tmp[i])) {
@@ -727,13 +739,10 @@ public final class Board {
     }
 
     public boolean hasNonPawnMaterial(int c) {
-        for (int s = 0; s < 128; s++) {
-            if ((s & 0x88) != 0) { s += 7; continue; }
-            int p = sq[s];
-            if (p != EMPTY && color(p) == c) {
-                int t = type(p);
-                if (t != PAWN && t != KING) return true;
-            }
+        int[] pl = plist[c];
+        for (int i = pcount[c] - 1; i >= 0; i--) {
+            int t = sq[pl[i]] & 7;
+            if (t != PAWN && t != KING) return true;
         }
         return false;
     }

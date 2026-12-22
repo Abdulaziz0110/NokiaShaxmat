@@ -1,7 +1,7 @@
 import uz.shaxmat.engine.*;
 /** Plays level A vs level B (times scaled down to imitate a slow phone). */
 public class LevelMatch {
-    static int[] TIME = {300, 500, 1000, 1000, 3000, 6000, 12000};
+    static int[] TIME = {200, 300, 500, 500, 1000, 2000, 5000};
     static int[] DEPTH = {1, 2, 4, 60, 60, 60, 60};
     static int[] NOISE = {200, 80, Integer.getInteger("n2", 25), 0, 0, 0, 0};
     static { DEPTH[2] = Integer.getInteger("d2", 4); }

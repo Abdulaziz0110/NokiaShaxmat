@@ -11,13 +11,13 @@ public final class Levels {
     public static final String[] NAMES = {
         "Yangi boshlovchi", "Havaskor", "O'rta", "Tez", "Kuchli", "Usta", "Maksimal"
     };
-    /** maximum thinking time per move, ms */
-    public static final int[] TIME = {300, 500, 1000, 1000, 3000, 6000, 12000};
+    /** maximum thinking time per move, ms (an obvious move takes a fraction of it) */
+    public static final int[] TIME = {200, 300, 500, 500, 1000, 2000, 5000};
     public static final int[] DEPTH = {1, 2, 4, 60, 60, 60, 60};
     /** random root noise, centipawns (makes the low levels miss things) */
     public static final int[] NOISE = {200, 80, 25, 0, 0, 0, 0};
     /** approximate rating shown to the user */
-    public static final int[] ELO = {500, 800, 1100, 1450, 1650, 1850, 2000};
+    public static final int[] ELO = {500, 800, 1100, 1650, 1850, 2050, 2200};
     public static final int DEFAULT = 4;
 
     /** Blitz clock choices (minutes); 0 = off. */
@@ -32,7 +32,7 @@ public final class Levels {
     public static final int RELAY_MS = 4000;
 
     /**
-     * Thinking time for one move in blitz mode, from the time left and the move number:
+     * The most thinking time for one move in blitz mode, from the time left and the move number:
      * the time left shared over the expected remaining moves (minus the copying time), never below 0.2 s,
      * and fast play when the clock is nearly empty.
      */
@@ -44,6 +44,8 @@ public final class Levels {
         int t = left / movesToGo - RELAY_MS;
         if (t > left / 6) t = left / 6;
         if (remainMs < 20000 && t > 600) t = 600;
+        // the engine plays well fast: never more than a hundredth of the clock (3 s at the start of 5 minutes)
+        if (t > remainMs / 100) t = remainMs / 100;
         if (t < 200) t = 200;
         return t;
     }

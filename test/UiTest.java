@@ -211,6 +211,14 @@ public class UiTest {
         check("ponder toggled", (Boolean) get(get(canvas, "store"), "ponder") != p0);
         menu("Raqib vaqtida");
 
+        // speed test shows positions per second
+        waitIdle(30000);
+        menu("Tezlik");
+        long te = System.currentTimeMillis() + 8000;
+        while (System.currentTimeMillis() < te && jobType() == 4) { Emu.pump(); Thread.sleep(20); }
+        Emu.pump();
+        check("speed test result: " + get(canvas, "message"), String.valueOf(get(canvas, "message")).indexOf(" poz/s") > 0);
+
         // help screen and back
         menu("Yordam");
         Displayable help = Emu.current();
@@ -220,7 +228,7 @@ public class UiTest {
 
         // menu back button
         javax.microedition.lcdui.List ml = openMenu();
-        check("menu has 12 items", Emu.items(ml).size() == 12);
+        check("menu has 13 items", Emu.items(ml).size() == 13);
         Emu.command(ml, cmd(ml, "Orqaga"));
         check("back from menu", Emu.current() == canvas);
         menu("Davom");
@@ -288,6 +296,30 @@ public class UiTest {
         Emu.key(canvas, Canvas.KEY_STAR);
         check("cannot undo bot's first move", "Qaytarish uchun yurish yo'q".equals(get(canvas, "message")));
 
+        // ponder hit: the user plays the move the bot expected, the bot's time already spent counts
+        Object st0 = get(canvas, "store");
+        int lev0 = (Integer) get(st0, "level");
+        set(st0, "level", 6); // up to 5 s per move
+        menu("Yangi");
+        Emu.select((javax.microedition.lcdui.List) Emu.current(), 0);
+        setFen.invoke(board(), "r2q1rk1/1b2bppp/p1n1pn2/1p6/3P4/1BN2N2/PP2QPPP/R1BR2K1 w - - 0 13");
+        refresh.invoke(game());
+        int[] first = new int[256];
+        lm.invoke(board(), (Object) first);
+        playByKeys(first[0]);
+        waitBot(20000);
+        int hitMove = (Integer) get(canvas, "ponderedMove");
+        check("bot ponders on an expected move", jobType() == 2 && hitMove != 0);
+        for (int i = 0; i < 100; i++) { Emu.pump(); Thread.sleep(20); }
+        int cHit = moveCount();
+        long hit0 = System.currentTimeMillis();
+        playByKeys(hitMove);
+        check("ponder search became the bot's move", moveCount() >= cHit + 1);
+        waitBot(8000);
+        long hitMs = System.currentTimeMillis() - hit0;
+        check("expected move answered in " + hitMs + " ms", moveCount() == cHit + 2 && hitMs < 3500);
+        set(st0, "level", lev0);
+
         // pointer input selects squares
         menu("Yangi");
         Emu.select((javax.microedition.lcdui.List) Emu.current(), 0);
@@ -337,7 +369,7 @@ public class UiTest {
         Class<?> levels = Class.forName("uz.shaxmat.Levels");
         Method bt = levels.getMethod("blitzTime", int.class, int.class);
         int t5 = (Integer) bt.invoke(null, 300000, 10), t1 = (Integer) bt.invoke(null, 60000, 10), tLow = (Integer) bt.invoke(null, 15000, 30), tEmpty = (Integer) bt.invoke(null, 3000, 40);
-        check("5 min: " + t5 + " ms per move", t5 >= 2500 && t5 <= 9000);
+        check("5 min: " + t5 + " ms per move", t5 >= 1500 && t5 <= 3000);
         check("1 min: " + t1 + " ms per move", t1 >= 200 && t1 <= 1500);
         check("15 s left: " + tLow + " ms", tLow <= 600);
         check("3 s left: " + tEmpty + " ms", tEmpty <= 200);

@@ -2,7 +2,7 @@
 # Builds Shaxmat.jar / Shaxmat.jad for Java ME (CLDC 1.1 / MIDP 2.0). Needs only a JDK and python3.
 set -e
 cd "$(dirname "$0")"
-VERSION=1.2.0
+VERSION=1.3.0
 B=build
 rm -rf $B/cldc $B/midp $B/classes $B/me $B/check $B/tools $B/dist
 mkdir -p $B/cldc $B/midp $B/classes $B/me $B/check $B/tools $B/dist
@@ -36,8 +36,8 @@ MicroEdition-Profile: MIDP-2.0
 MicroEdition-Configuration: CLDC-1.1
 Nokia-MIDlet-Category: Game
 EOM
-cp res/*.png res/book.bin $B/me/
-cp res/*.png res/book.bin $B/check/
+cp res/*.png res/book.bin res/net.bin $B/me/
+cp res/*.png res/book.bin res/net.bin $B/check/
 # plain zip entries (sizes in local headers, no data descriptors) - safest for old phones
 python3 - "$B" <<'EOP'
 import os, sys, zipfile

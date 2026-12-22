@@ -14,7 +14,6 @@ public final class Search {
     static final int MAXPLY = 64;
 
     private static final int EXACT = 1, LOWER = 2, UPPER = 3;
-    private static final int[] FUT = {0, 150, 300, 500};
 
     /** 1000 * ln(i) for i = 0..63 (CLDC has no Math.log). */
     private static final int[] LN = {
@@ -57,21 +56,30 @@ public final class Search {
     private final int[][] ms = new int[MAXPLY][256];
     private final int[][] killer = new int[MAXPLY][2];
     private final int[] hist = new int[16 * 128];
+    /** Quiet moves already searched at a node (history indexes): they are made less attractive after a cutoff. */
+    private static final int TRIED = 32;
+    private final int[][] tried = new int[MAXPLY][TRIED];
     /** Quiet move that refuted the previous move, indexed by [previous piece * 128 + previous target]. */
     private final int[] counter = new int[16 * 128];
     private int curCounter;
     private final int[][] pv = new int[MAXPLY][MAXPLY];
     private final int[] pvLen = new int[MAXPLY];
+    /** static evaluation at each ply of the current line (-INF when in check) */
+    private final int[] evalAt = new int[MAXPLY + 2];
 
     private final int[] rootMoves = new int[256];
     private final int[] rootScores = new int[256];
     private final int[] rootNoise = new int[256];
     private int rootCount;
+    private int bestNodes; // nodes spent on the best root move in the last iteration
 
     public volatile boolean stop;
-    private boolean infinite;
-    private long startTime;
-    private long hardLimit;
+    private volatile boolean prepared;
+    private volatile boolean infinite;
+    private volatile long startTime;
+    private volatile long hardLimit;
+    /** Share of the time limit (percent) after which no new iteration is started; set after each iteration. */
+    private volatile int softPercent;
     private long lastTick;
     public int nodes;
     /** Stop after this many nodes (0 = no limit). Used by desktop tests to imitate a slow phone. */
@@ -120,6 +128,23 @@ public final class Search {
     }
 
     /**
+     * Resets the stop flag and the time limits for the next think(). Call it before starting the thread that runs
+     * think(): then a stop or a ponderHit() that comes before the thread has really started is not lost.
+     */
+    public void prepare(int timeMs, boolean inf) {
+        stop = false;
+        infinite = inf;
+        startTime = System.currentTimeMillis();
+        lastTick = startTime;
+        endTime = startTime;
+        hardLimit = timeMs < 50 ? 50 : timeMs;
+        softPercent = 45;
+        depthReached = 0;
+        rootCount = 0;
+        prepared = true;
+    }
+
+    /**
      * Search the given position.
      * @param timeMs time budget in ms (ignored when infinite)
      * @param maxDepth depth limit
@@ -128,17 +153,14 @@ public final class Search {
      * @return best move or 0 when there is no legal move
      */
     public int think(Board pos, int timeMs, int maxDepth, int noise, boolean inf) {
+        if (!prepared) prepare(timeMs, inf);
+        prepared = false;
         b.copyFrom(pos);
-        stop = false;
-        infinite = inf;
+        ev.setRoot(b);
         nodes = 0;
-        startTime = System.currentTimeMillis();
-        lastTick = startTime;
-        hardLimit = timeMs < 50 ? 50 : timeMs;
         gen = (gen + 1) & 3;
         bestMove = 0;
         bestScore = 0;
-        depthReached = 0;
         ponderMove = 0;
         if (maxDepth > MAXPLY - 4) maxDepth = MAXPLY - 4;
 
@@ -166,6 +188,7 @@ public final class Search {
         }
 
         int prev = 0;
+        int lastBest = 0, stable = 0;
         for (int depth = 1; depth <= maxDepth; depth++) {
             int alpha = -INF, beta = INF, delta = 35;
             if (depth >= 4 && noise == 0) {
@@ -173,6 +196,7 @@ public final class Search {
                 beta = prev + delta;
             }
             int score;
+            int nodes0 = nodes;
             while (true) {
                 score = searchRoot(alpha, beta, depth);
                 if (stop) break;
@@ -189,20 +213,52 @@ public final class Search {
                 }
             }
             if (stop) break;
+            int drop = depth > 4 ? prev - score : 0;
             prev = score;
             bestMove = rootMoves[0];
+            if (bestMove == lastBest) stable++; else stable = 0;
+            lastBest = bestMove;
             bestScore = score;
             depthReached = depth;
             ponderMove = pvLen[0] > 1 ? pv[0][1] : 0;
+            // an obvious move is played quickly, a changing or worsening one gets more time
+            int soft = stable == 0 ? 60 : (stable < 3 ? 45 : (stable < 6 ? 32 : 22));
+            if (depth >= 6 && bestNodes > (nodes - nodes0) / 10 * 9) soft = soft * 3 / 5;
+            if (drop > 25) soft = soft + 25;
+            softPercent = soft;
             if (listener != null) listener.searchInfo(depth, score, nodes, bestMove);
             if (!infinite) {
                 long el = System.currentTimeMillis() - startTime;
-                if (el > hardLimit * 45 / 100) break;
+                if (el > hardLimit * soft / 100) break;
                 if (nodeLimit > 0 && nodes > nodeLimit * 45 / 100) break;
                 if (score > MATE_BOUND && depth > (MATE - score) + 2) break;
             }
         }
+        endTime = System.currentTimeMillis();
+        if (ponderMove == 0 && b.make(bestMove)) {
+            // the expected reply was cut from the main line: ask the hash table
+            int r = probeMove();
+            if (r != 0 && b.isPseudoLegal(r)) ponderMove = r;
+            b.unmake();
+        }
         return bestMove;
+    }
+
+    /**
+     * The opponent played the expected move while think() was running without a time limit on the position
+     * after it: go on with this limit, counted from the start of that search. Often the answer is ready at once.
+     */
+    public void ponderHit(int timeMs) {
+        long el = System.currentTimeMillis() - startTime;
+        hardLimit = timeMs < 50 ? 50 : timeMs;
+        if (rootCount == 1 || (depthReached >= 4 && el > hardLimit * softPercent / 100)) stop = true;
+        infinite = false;
+    }
+
+    /** Moves a history value towards +-16384 by the given bonus. */
+    private void addHistory(int i, int bonus) {
+        int h = hist[i];
+        hist[i] = h + bonus - h * (bonus < 0 ? -bonus : bonus) / 16384;
     }
 
     /** Static evaluation with a small cache keyed by the position hash. */
@@ -244,6 +300,7 @@ public final class Search {
             int a = alpha <= -INF + 1000 ? alpha : alpha - nz;
             int bt = beta >= INF - 1000 ? beta : beta - nz;
             b.make(m);
+            int before = nodes;
             int sc;
             if (i == 0) {
                 sc = -search(-bt, -a, depth - 1, 1, true);
@@ -260,6 +317,7 @@ public final class Search {
                 if (sc > alpha) {
                     alpha = sc;
                     bestIdx = i;
+                    bestNodes = nodes - before;
                     pv[0][0] = m;
                     int len = pvLen[1] < 1 ? 1 : pvLen[1];
                     for (int k = 1; k < len; k++) pv[0][k] = pv[1][k];
@@ -283,12 +341,14 @@ public final class Search {
         }
         if (stop && bestIdx >= 0) {
             // a partially searched iteration still proved this move best so far
+            if (bestMove != rootMoves[0]) ponderMove = pvLen[0] > 1 ? pv[0][1] : 0;
             bestMove = rootMoves[0];
         }
         return best;
     }
 
     private void checkTime() {
+        if ((nodes & 1023) == 0) Thread.yield();
         long now = System.currentTimeMillis();
         if (!infinite && now - startTime > hardLimit) stop = true;
         if (nodeLimit > 0 && nodes >= nodeLimit) stop = true;
@@ -296,11 +356,10 @@ public final class Search {
             lastTick = now;
             if (listener != null) listener.searchTick();
         }
-        Thread.yield();
     }
 
     private int search(int alpha, int beta, int depth, int ply, boolean nullOk) {
-        if ((++nodes & 1023) == 0) checkTime();
+        if ((++nodes & 255) == 0) checkTime();
         if (stop) return 0;
         boolean pvNode = beta - alpha > 1;
         pvLen[ply] = ply;
@@ -334,6 +393,9 @@ public final class Search {
         }
 
         int staticEval = inCheck ? -INF : evaluate();
+        evalAt[ply] = staticEval;
+        // is our position getting better than two plies ago? then prune less, otherwise more
+        boolean improving = !inCheck && ply >= 2 && staticEval > evalAt[ply - 2];
 
         if (!pvNode && !inCheck && beta < MATE_BOUND && beta > -MATE_BOUND) {
             // reverse futility
@@ -355,46 +417,67 @@ public final class Search {
             }
         }
 
-        // internal iterative deepening
-        if (ttMove == 0 && pvNode && depth >= 5) {
-            search(alpha, beta, depth - 2, ply, nullOk);
-            if (stop) return 0;
-            if (ttKey[idx] == key) ttMove = ttData[idx] & 0x1FFFFF;
-        }
+        // no hash move: a shallower search is good enough here and fills the table
+        if (ttMove == 0 && depth >= 4) depth--;
 
         int[] list = mv[ply];
         int[] sc0 = ms[ply];
-        int n = b.genMoves(list, 0, false);
-        curCounter = counterMove();
-        int cm = curCounter;
-        for (int i = 0; i < n; i++) {
-            int m = list[i];
-            sc0[i] = m == ttMove ? 2000000 : scoreMove(m, ply, 0);
-        }
+        int cm = counterMove();
+        // moves are generated in stages: hash move, captures, quiet moves (often the first one is enough)
+        boolean ttFirst = ttMove != 0 && b.isPseudoLegal(ttMove);
+        int stage = ttFirst ? 0 : 1;
+        int n = 0, i = 0;
 
-        boolean futile = !pvNode && !inCheck && depth <= 3
-                && staticEval + FUT[depth] <= alpha && alpha > -MATE_BOUND && alpha < MATE_BOUND;
+        boolean futile = !pvNode && !inCheck && depth <= 6
+                && staticEval + 60 + 90 * depth <= alpha && alpha > -MATE_BOUND && alpha < MATE_BOUND;
+        int maxQuiet = improving ? 4 + depth * depth : 2 + depth * depth / 2 + depth;
         int k0 = killer[ply][0], k1 = killer[ply][1];
         int legal = 0;
+        int triedCount = 0;
         int best = -INF;
         int bestM = 0;
         int origAlpha = alpha;
 
-        for (int i = 0; i < n; i++) {
-            // selection sort step
-            int bi = i;
-            for (int j = i + 1; j < n; j++) if (sc0[j] > sc0[bi]) bi = j;
-            int m = list[bi];
-            list[bi] = list[i]; list[i] = m;
-            int t = sc0[bi]; sc0[bi] = sc0[i]; sc0[i] = t;
+        while (true) {
+            int m, ord;
+            if (stage == 0) {
+                m = ttMove;
+                ord = 2000000;
+                stage = 1;
+            } else {
+                if (stage == 1) {
+                    n = b.genMoves(list, 0, Board.GEN_CAPTURES);
+                    for (int j = 0; j < n; j++) sc0[j] = scoreMove(list[j], ply, 0);
+                    stage = 2;
+                }
+                int bi = i;
+                for (int j = i + 1; j < n; j++) if (sc0[j] > sc0[bi]) bi = j;
+                if (stage == 2 && (i >= n || sc0[bi] < 0)) {
+                    // good captures are used up: add the quiet moves
+                    int q = n;
+                    n = b.genMoves(list, n, Board.GEN_QUIETS);
+                    curCounter = cm;
+                    for (int j = q; j < n; j++) sc0[j] = list[j] == ttMove ? 2000000 : scoreMove(list[j], ply, 0);
+                    stage = 3;
+                    bi = i;
+                    for (int j = i + 1; j < n; j++) if (sc0[j] > sc0[bi]) bi = j;
+                }
+                if (i >= n) break;
+                m = list[bi];
+                list[bi] = list[i];
+                ord = sc0[bi];
+                sc0[bi] = sc0[i];
+                i++;
+                if (ttFirst && m == ttMove) continue;
+            }
 
-            int fl = Board.flags(m);
-            boolean quiet = (fl & Board.F_CAPTURE) == 0 && Board.promo(m) == 0;
-            int moverPiece = b.sq[Board.from(m)];
+            int fl = (m >> 17 & 15);
+            boolean quiet = (fl & Board.F_CAPTURE) == 0 && (m >> 14 & 7) == 0;
+            int moverPiece = b.sq[(m & 127)];
             // static exchange pruning of moves that just lose material (before making them)
             if (!pvNode && !inCheck && legal > 0 && depth <= 5 && best > -MATE_BOUND) {
                 int limit = quiet ? -60 * depth : -100 * depth;
-                if (sc0[i] < 750000 && (quiet || sc0[i] < 0) && b.see(m) < limit) continue;
+                if (ord < 750000 && (quiet || ord < 0) && b.see(m) < limit) continue;
             }
             if (!b.make(m)) continue;
             legal++;
@@ -402,7 +485,7 @@ public final class Search {
 
             if (quiet && !givesCheck && legal > 1 && !inCheck) {
                 if (futile) { b.unmake(); continue; }
-                if (!pvNode && depth <= 3 && legal > 4 + depth * depth * 2) { b.unmake(); continue; }
+                if (!pvNode && depth <= 6 && legal > maxQuiet && best > -MATE_BOUND) { b.unmake(); continue; }
             }
 
             int sc;
@@ -414,9 +497,9 @@ public final class Search {
                         && legal > (pvNode ? 3 : 1)) {
                     red = lmr(depth, legal);
                     if (pvNode) red--;
+                    else if (!improving) red++;
                     if (m == cm) red--;
-                    int h = hist[moverPiece * 128 + Board.to(m)];
-                    if (h > 20000) red--;
+                    red -= hist[moverPiece * 128 + (m >> 7 & 127)] / 6000;
                     if (red > depth - 2) red = depth - 2;
                     if (red < 0) red = 0;
                 }
@@ -426,6 +509,7 @@ public final class Search {
             }
             b.unmake();
             if (stop) return 0;
+            int hidx = moverPiece * 128 + (m >> 7 & 127);
 
             if (sc > best) {
                 best = sc;
@@ -444,19 +528,19 @@ public final class Search {
                             }
                             int last = b.lastMove();
                             if (last != 0) {
-                                int lt = Board.to(last);
+                                int lt = (last >> 7 & 127);
                                 counter[b.sq[lt] * 128 + lt] = m;
                             }
-                            int hi = moverPiece * 128 + Board.to(m);
-                            hist[hi] += depth * depth;
-                            if (hist[hi] > 400000) {
-                                for (int h = 0; h < hist.length; h++) hist[h] >>= 1;
-                            }
+                            int bonus = depth * depth * 16;
+                            if (bonus > 1600) bonus = 1600;
+                            addHistory(moverPiece * 128 + (m >> 7 & 127), bonus);
+                            for (int j = 0; j < triedCount; j++) addHistory(tried[ply][j], -bonus);
                         }
                         break;
                     }
                 }
             }
+            if (quiet && triedCount < TRIED) tried[ply][triedCount++] = hidx;
         }
 
         if (legal == 0) return inCheck ? -MATE + ply : 0;
@@ -468,7 +552,7 @@ public final class Search {
     }
 
     private int qsearch(int alpha, int beta, int ply, int qd) {
-        if ((++nodes & 1023) == 0) checkTime();
+        if ((++nodes & 255) == 0) checkTime();
         if (stop) return 0;
         if (ply >= MAXPLY - 2) return evaluate();
 
@@ -485,7 +569,7 @@ public final class Search {
 
         int[] list = mv[ply];
         int[] sc0 = ms[ply];
-        int n = b.genMoves(list, 0, !inCheck);
+        int n = b.genMoves(list, 0, inCheck ? Board.GEN_ALL : Board.GEN_CAPTURES);
         for (int i = 0; i < n; i++) sc0[i] = scoreMove(list[i], ply, 1);
 
         int legal = 0;
@@ -497,10 +581,10 @@ public final class Search {
             list[bi] = list[i]; list[i] = m;
             int t = sc0[bi]; sc0[bi] = sc0[i]; sc0[i] = t;
 
-            int fl = Board.flags(m);
-            int to = Board.to(m);
-            if (!inCheck && Board.promo(m) == 0) {
-                int victim = (fl & Board.F_EP) != 0 ? Board.PAWN : Board.type(b.sq[to]);
+            int fl = (m >> 17 & 15);
+            int to = (m >> 7 & 127);
+            if (!inCheck && (m >> 14 & 7) == 0) {
+                int victim = (fl & Board.F_EP) != 0 ? Board.PAWN : (b.sq[to] & 7);
                 if (standPat + Eval.VALUE[victim] + 200 < alpha) continue;
                 if (sc0[i] < 0) continue; // loses material in the exchange (see scoreMove)
             }
@@ -522,11 +606,11 @@ public final class Search {
     }
 
     private int scoreMove(int m, int ply, int q) {
-        int fl = Board.flags(m);
-        int pr = Board.promo(m);
+        int fl = (m >> 17 & 15);
+        int pr = (m >> 14 & 7);
         if ((fl & Board.F_CAPTURE) != 0) {
-            int victim = (fl & Board.F_EP) != 0 ? Board.PAWN : Board.type(b.sq[Board.to(m)]);
-            int attacker = Board.type(b.sq[Board.from(m)]);
+            int victim = (fl & Board.F_EP) != 0 ? Board.PAWN : (b.sq[(m >> 7 & 127)] & 7);
+            int attacker = (b.sq[(m & 127)] & 7);
             int mvvLva = victim * 100 - attacker + (pr == Board.QUEEN ? 50000 : 0);
             // a capture that loses material in the exchange is tried after the quiet moves
             if (Eval.VALUE[attacker] > Eval.VALUE[victim] && pr == 0 && b.see(m) < 0) return -100000 + mvvLva;
@@ -538,15 +622,14 @@ public final class Search {
         if (m == killer[ply][0]) return 900000;
         if (m == killer[ply][1]) return 800000;
         if (m == curCounter) return 750000;
-        int h = hist[b.sq[Board.from(m)] * 128 + Board.to(m)];
-        return h > 700000 ? 700000 : h;
+        return 20000 + hist[b.sq[m & 127] * 128 + (m >> 7 & 127)];
     }
 
     /** The stored refutation of the opponent's last move, or 0. */
     private int counterMove() {
         int last = b.lastMove();
         if (last == 0) return 0;
-        int to = Board.to(last);
+        int to = (last >> 7 & 127);
         return counter[b.sq[to] * 128 + to];
     }
 
@@ -581,6 +664,8 @@ public final class Search {
         return s;
     }
 
-    /** Elapsed time of the current/last search in ms. */
-    public long elapsed() { return System.currentTimeMillis() - startTime; }
+    private long endTime;
+
+    /** How long the last finished search took, ms. */
+    public long elapsedAtEnd() { return endTime - startTime; }
 }

@@ -7,7 +7,7 @@ public class EngineTest {
     static long perft(Board b, int d) {
         if (d == 0) return 1;
         int[] l = new int[256];
-        int n = b.genMoves(l, 0, false);
+        int n = b.genMoves(l, 0, Board.GEN_ALL);
         long c = 0;
         for (int i = 0; i < n; i++) {
             if (!b.make(l[i])) continue;
@@ -35,30 +35,101 @@ public class EngineTest {
         for (int i = 0; i < P.length; i++) {
             b.setFen(P[i][0]);
             long h0 = b.hash;
-            int mg0 = b.mg[0], mg1 = b.mg[1], eg0 = b.eg[0], ph = b.phase;
             long t = System.currentTimeMillis();
             long n = perft(b, Integer.parseInt(P[i][1]));
             long ms = System.currentTimeMillis() - t;
-            boolean restored = b.hash == h0 && b.mg[0] == mg0 && b.mg[1] == mg1 && b.eg[0] == eg0 && b.phase == ph;
+            boolean restored = b.hash == h0;
             check("perft #" + i + " = " + n + " (" + ms + " ms)", n == Long.parseLong(P[i][2]) && restored);
         }
 
         // incremental state must equal a fresh recompute after random games
         java.util.Random r = new java.util.Random(7);
-        boolean incOk = true;
+        boolean incOk = true, netOk = true, genOk = true;
+        check("network loaded", Net.load());
+        Eval inc = new Eval(), fresh = new Eval();
         for (int g = 0; g < 200 && incOk; g++) {
             b.setStart();
-            for (int ply = 0; ply < 120; ply++) {
+            int rootPly = 0;
+            inc.setRoot(b);
+            for (int ply = 0; ply < 160; ply++) {
                 int[] l = new int[256];
                 int n = b.legalMoves(l);
                 if (n == 0) break;
+                int[] all = new int[256], staged = new int[256];
+                int na = b.genMoves(all, 0, Board.GEN_ALL);
+                int ns = b.genMoves(staged, b.genMoves(staged, 0, Board.GEN_CAPTURES), Board.GEN_QUIETS);
+                java.util.Arrays.sort(all, 0, na);
+                java.util.Arrays.sort(staged, 0, ns);
+                if (na != ns || !java.util.Arrays.equals(all, staged)) genOk = false;
+                for (int i = 0; i < na; i++) if ((Board.flags(all[i]) & Board.F_CASTLE) == 0 && !b.isPseudoLegal(all[i])) genOk = false;
+                if (ply - rootPly >= 60) { rootPly = ply; inc.setRoot(b); }
                 b.make(l[r.nextInt(n)]);
-                long h = b.hash; int m0 = b.mg[0], m1 = b.mg[1], e0 = b.eg[0], e1 = b.eg[1], ph = b.phase;
+                long h = b.hash;
+                boolean chk = b.inCheck();
+                if (r.nextInt(3) != 0) { // skip some plies: the network then updates over several moves
+                    fresh.setRoot(b);
+                    if (inc.evaluate(b) != fresh.evaluate(b)) netOk = false;
+                }
                 b.recompute();
-                if (h != b.hash || m0 != b.mg[0] || m1 != b.mg[1] || e0 != b.eg[0] || e1 != b.eg[1] || ph != b.phase) { incOk = false; break; }
+                if (h != b.hash || chk != b.inCheck()) { incOk = false; break; }
             }
         }
-        check("incremental hash/eval consistent over 200 random games", incOk);
+        check("incremental hash and check flag consistent over 200 random games", incOk);
+        check("incremental network output equals a fresh one", netOk);
+        check("staged move generation equals full generation", genOk);
+        b.setFen("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        fresh.setRoot(b);
+        check("network: queen up is worth " + fresh.evaluate(b), fresh.evaluate(b) > 500);
+
+        // ponder hit: an unlimited search becomes a timed one and ends quickly with a legal move
+        final Search ps = new Search(14);
+        final Board pb = new Board();
+        pb.setFen("r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3");
+        final int[] got2 = new int[1];
+        Thread pt = new Thread() { public void run() { got2[0] = ps.think(pb, 0, 60, 0, true); } };
+        pt.start();
+        long hit = 0;
+        try {
+            Thread.sleep(700);
+            boolean running = pt.isAlive();
+            hit = System.currentTimeMillis();
+            ps.ponderHit(1000);
+            pt.join(5000);
+            hit = System.currentTimeMillis() - hit;
+            int[] pl2 = new int[256];
+            int pn = pb.legalMoves(pl2);
+            boolean legal2 = false;
+            for (int i = 0; i < pn; i++) if (pl2[i] == got2[0]) legal2 = true;
+            check("ponder hit answered in " + hit + " ms, depth " + ps.depthReached, running && legal2 && hit < 450);
+        } catch (InterruptedException e) { check("ponder hit", false); }
+
+        // a stop or a ponder hit that comes before the search thread has started must not be lost
+        for (int i = 0; i < 2; i++) {
+            final Search es = new Search(12);
+            es.prepare(0, true);
+            if (i == 0) es.stop = true; else es.ponderHit(100);
+            Thread et = new Thread() { public void run() { es.think(pb, 0, 60, 0, true); } };
+            et.setDaemon(true);
+            et.start();
+            try { et.join(3000); } catch (InterruptedException e) { /* checked below */ }
+            check(i == 0 ? "early stop is kept" : "early ponder hit is kept", !et.isAlive() && es.bestMove != 0);
+            es.stop = true;
+        }
+
+        // lone king endings are won, not only evaluated as won
+        String[] mates = {"8/8/8/3k4/8/8/8/R3K3 w - - 0 1", "8/8/8/3k4/8/8/8/3QK3 w - - 0 1", "8/8/4k3/8/8/8/8/2B1KB2 w - - 0 1"};
+        for (int i = 0; i < mates.length; i++) {
+            b.setFen(mates[i]);
+            Search ms = new Search(16);
+            ms.nodeLimit = 30000;
+            int plies = 0;
+            int[] l = new int[256];
+            while (b.legalMoves(l) > 0 && b.half < 100 && plies < 120) {
+                b.make(ms.think(b, 1000000, 60, 0, false));
+                plies++;
+            }
+            check("lone king mated in " + plies + " plies", b.inCheck() && b.legalMoves(l) == 0);
+        }
 
         // opening book: loads, and answers along the theory lines it was built from
         int bsize = Book.size();
@@ -97,7 +168,7 @@ public class EngineTest {
             int m = s.think(b, 4000, 60, 0, false);
             String got = Board.moveToUci(m);
             check("tactic " + T[i][2] + ": want " + T[i][1] + " got " + got + " d=" + s.depthReached
-                    + " sc=" + s.bestScore + " n=" + s.nodes + " " + s.elapsed() + "ms", got.equals(T[i][1]));
+                    + " sc=" + s.bestScore + " n=" + s.nodes + " " + s.elapsedAtEnd() + "ms", got.equals(T[i][1]));
         }
 
         // speed
@@ -105,7 +176,7 @@ public class EngineTest {
         s.clearHashAndHistory();
         s.think(b, 3000, 60, 0, false);
         System.out.println("INFO startpos 3s: depth " + s.depthReached + ", nodes " + s.nodes + ", nps "
-                + (s.nodes * 1000L / Math.max(1, s.elapsed())));
+                + (s.nodes * 1000L / Math.max(1, s.elapsedAtEnd())));
 
         // self play: legality and termination
         StringBuilder games = new StringBuilder();

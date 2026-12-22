@@ -38,11 +38,11 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
     private static final int[] SIZES = {12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 56, 64};
 
     // ---- job types ----
-    private static final int JOB_NONE = 0, JOB_BOT = 1, JOB_PONDER = 2, JOB_HINT = 3;
+    private static final int JOB_NONE = 0, JOB_BOT = 1, JOB_PONDER = 2, JOB_HINT = 3, JOB_TEST = 4;
 
     // ---- menu items ----
     private static final int M_CONTINUE = 0, M_NEW = 1, M_UNDO = 2, M_HINT = 3, M_FORCE = 4,
-            M_FLIP = 5, M_LEVEL = 6, M_CLOCK = 7, M_INPUT = 8, M_PONDER = 9, M_HELP = 10, M_EXIT = 11;
+            M_FLIP = 5, M_LEVEL = 6, M_CLOCK = 7, M_INPUT = 8, M_PONDER = 9, M_SPEED = 10, M_HELP = 11, M_EXIT = 12;
 
     private final ShaxmatMIDlet midlet;
     private final Display display;
@@ -83,6 +83,7 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
     private final Board snapshot = new Board();
     private int jobTime, jobDepth, jobNoise, jobPreset;
     private boolean jobInfinite;
+    private int ponderedMove; // the user's move the running ponder job expects (0 = none)
     private long jobStart;
     private volatile int infoDepth;
     private volatile int infoScore;
@@ -169,6 +170,8 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         infoDepth = 0;
         infoScore = 0;
         jobId++;
+        // before the thread starts, so that a key pressed right away cannot be missed by the search
+        search.prepare(timeMs, infinite);
         Thread t = new Thread(this);
         if (type == JOB_PONDER) t.setPriority(Thread.MIN_PRIORITY);
         worker = t;
@@ -190,33 +193,53 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         jobType = JOB_NONE;
     }
 
+    /** The longest the bot may think now, ms; in blitz it is taken from the clock. */
+    private int botTime() {
+        if (store.clockMin > 0) return Levels.blitzTime(store.remainMs, game.board.fullMove);
+        return Levels.TIME[store.level];
+    }
+
     private void startBot() {
         stopEngine();
         snapshot.copyFrom(game.board);
         int preset = Book.probe(game.board);
         int lv = store.level;
         if (store.clockMin > 0) {
-            // blitz: full strength, thinking time taken from the clock
-            startJob(JOB_BOT, Levels.blitzTime(store.remainMs, game.board.fullMove), 60, 0, false, preset);
+            startJob(JOB_BOT, botTime(), 60, 0, false, preset); // blitz: full strength
         } else {
-            startJob(JOB_BOT, Levels.TIME[lv], Levels.DEPTH[lv], Levels.NOISE[lv], false, preset);
+            startJob(JOB_BOT, botTime(), Levels.DEPTH[lv], Levels.NOISE[lv], false, preset);
         }
         repaint();
     }
 
+    /**
+     * The user played the move the bot was already thinking about: that search becomes the bot's move,
+     * and the time it has already used counts.
+     */
+    private boolean ponderHit(int m) {
+        if (jobType != JOB_PONDER || worker == null || ponderedMove != m) return false;
+        if (Book.probe(game.board) != 0) return false;
+        jobType = JOB_BOT;
+        jobPreset = 0;
+        jobStart = System.currentTimeMillis();
+        search.ponderHit(botTime());
+        return true;
+    }
+
     private void startPonder(int predicted) {
-        if (!store.ponder || predicted == 0 || !game.isLegal(predicted)) return;
-        if (Levels.NOISE[store.level] != 0) return;
+        if (!store.ponder) return;
+        if (Levels.NOISE[store.level] != 0 && store.clockMin == 0) return;
         stopEngine();
         snapshot.copyFrom(game.board);
-        if (!snapshot.make(predicted)) return;
+        ponderedMove = 0;
+        // without an expected move the user's own position is searched: it fills the hash table
+        if (predicted != 0 && game.isLegal(predicted) && snapshot.make(predicted)) ponderedMove = predicted;
         startJob(JOB_PONDER, 0, 60, 0, true, 0);
     }
 
     /** Worker thread body. */
     public void run() {
         final int myId = jobId;
-        final int type = jobType;
         int result = 0;
         int score = 0;
         int depth = 0;
@@ -241,13 +264,14 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         final int ponder = fromBook ? 0 : search.ponderMove;
         display.callSerially(new Runnable() {
             public void run() {
-                jobDone(myId, type, r, s, d, book, ponder);
+                jobDone(myId, r, s, d, book, ponder);
             }
         });
     }
 
-    private void jobDone(int id, int type, int move, int score, int depth, boolean book, int ponder) {
+    private void jobDone(int id, int move, int score, int depth, boolean book, int ponder) {
         if (id != jobId) return;
+        int type = jobType; // a ponder job may have become the bot's move meanwhile
         worker = null;
         jobType = JOB_NONE;
         if (type == JOB_BOT) {
@@ -279,6 +303,13 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
                 targetCount = 0;
                 message = concat("Maslahat: ", game.board.toSan(move));
             }
+        } else if (type == JOB_TEST) {
+            long el = search.elapsedAtEnd();
+            StringBuffer b = new StringBuffer(40);
+            b.append((int) (search.nodes * 1000L / (el < 1 ? 1 : el)));
+            b.append(" poz/s, chuqurlik ");
+            b.append(depth);
+            message = b.toString();
         }
         repaint();
     }
@@ -355,7 +386,7 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
     }
 
     private void userMove(int m) {
-        stopEngine();
+        if (jobType != JOB_PONDER) stopEngine();
         if (!game.play(m)) return;
         selected = -1;
         targetCount = 0;
@@ -364,8 +395,9 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         digitCount = 0;
         store.save(game);
         if (game.status() != Game.ONGOING) {
+            stopEngine();
             showGameOver();
-        } else {
+        } else if (!ponderHit(m)) {
             startBot();
         }
         repaint();
@@ -718,6 +750,7 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         menuList.append(concat("Blits soati: ", clockName(store.clockMin)), null);
         menuList.append(store.digitInput ? "Kiritish: raqamlar (e2e4 = 5254)" : "Kiritish: kursor", null);
         menuList.append(store.ponder ? "Raqib vaqtida o'ylash: Ha" : "Raqib vaqtida o'ylash: Yo'q", null);
+        menuList.append("Tezlik testi (3 s)", null);
         menuList.append("Yordam", null);
         menuList.append("Chiqish", null);
         menuList.addCommand(cmdBack);
@@ -789,6 +822,9 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
                 store.save(game);
                 message = store.ponder ? "Raqib vaqtida o'ylash yoqildi" : "Raqib vaqtida o'ylash o'chirildi";
                 break;
+            case M_SPEED:
+                speedTest();
+                break;
             case M_HELP:
                 showHelp();
                 return;
@@ -802,6 +838,17 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
         }
         display.setCurrent(this);
         repaint();
+    }
+
+    /** Measures the engine's speed on this phone on a fixed middlegame position. */
+    private void speedTest() {
+        if (jobType == JOB_BOT) {
+            message = "Bot o'ylayapti, kuting";
+            return;
+        }
+        stopEngine();
+        snapshot.setFen("r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N2N2/PP2BPPP/R1BQ1RK1 w - - 0 9");
+        startJob(JOB_TEST, 3000, 60, 0, false, 0);
     }
 
     private static String clockName(int min) {
@@ -858,9 +905,11 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
             helpForm.append("Blits soati (Menyu): 1, 3, 5, 10 yoki 15 daqiqa tanlang. Bot to'liq kuchda o'ynaydi va har yurishga ");
             helpForm.append("qolgan vaqtga qarab o'ylaydi: oxirigacha vaqt yetadi. Yurishni ko'chirish uchun har safar 4 soniya hisobga olinadi. ");
             helpForm.append("Ekranning o'ng pastida taxminiy qolgan vaqt ko'rinadi.\n\n");
-            helpForm.append("Darajalar: bot qancha ko'p o'ylasa, shuncha kuchli. Tez darajada 1 soniya, Maksimal darajada 12 soniyagacha o'ylaydi. Reytinglar taxminiy. ");
-            helpForm.append("Raqib vaqtida o'ylash yoqilsa, bot siz o'ylayotganda ham hisoblaydi va kuchliroq o'ynaydi, ");
-            helpForm.append("lekin batareya tezroq sarflanadi.\n\n");
+            helpForm.append("Darajalar: bot qancha ko'p o'ylasa, shuncha kuchli. Tez darajada ko'pi bilan 0.5 soniya, Maksimal darajada ko'pi bilan 5 soniya o'ylaydi; ");
+            helpForm.append("yurish aniq bo'lsa ancha tez o'ynaydi. Reytinglar taxminiy.\n\n");
+            helpForm.append("Raqib vaqtida o'ylash yoqilsa, bot siz yurishni kiritguningizcha hisoblab turadi: kutgan yurishi o'ynalsa, darhol javob beradi. ");
+            helpForm.append("Batareya tezroq sarflanadi.\n\n");
+            helpForm.append("Tezlik testi: bot shu telefonda soniyasiga nechta pozitsiya hisoblashini ko'rsatadi.\n\n");
             helpForm.append("O'yin avtomatik saqlanadi.");
             helpForm.addCommand(cmdBack);
             helpForm.setCommandListener(this);
@@ -1045,6 +1094,7 @@ public final class ChessCanvas extends Canvas implements CommandListener, Search
             return b.toString();
         }
         if (jobType == JOB_HINT) return "Maslahat qidirilmoqda...";
+        if (jobType == JOB_TEST) return "Tezlik o'lchanmoqda...";
         if (game.board.inCheck()) return "Shoh! Sizning yurishingiz";
         return "Sizning yurishingiz";
     }
